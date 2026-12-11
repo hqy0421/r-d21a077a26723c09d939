@@ -1,21 +1,39 @@
-import { applyRange, readRange } from '../document/text.js';
+import { applyRange, rangeWithin, readRange } from '../document/text.js';
 
 function nativeKind(event) {
   return event.inputType || event.type;
 }
 
+function insertText(base, range, data) {
+  return base.slice(0, range.start) + data + base.slice(range.end);
+}
+
+function roundEvent(type) {
+  return type.startsWith('composition') || type === 'beforeinput' || type === 'input';
+}
+
+function compositionInput(event) {
+  return event.isComposing
+    || event.inputType === 'insertCompositionText'
+    || event.inputType === 'insertFromComposition';
+}
+
 export class CompositionSurface {
   #editor;
   #getSection;
+  #lookup;
   #events;
   #history;
-  #session = null;
+  #rounds = new Map();
+  #live = null;
+  #orphan = null;
   #counter = 0;
   #before = null;
 
-  constructor(editor, getSection, history, events) {
+  constructor(editor, getSection, history, events, lookup = null) {
     this.#editor = editor;
     this.#getSection = getSection;
+    this.#lookup = lookup || ((id) => id === getSection().id ? getSection() : null);
     this.#history = history;
     this.#events = events;
     editor.addEventListener('compositionstart', (event) => this.begin(event));
@@ -30,22 +48,51 @@ export class CompositionSurface {
   }
 
   get composing() {
-    return this.#session !== null;
+    return this.#live !== null;
   }
 
   get candidate() {
-    return this.#session && { ...this.#session };
+    const round = this.#rounds.get(this.#getSection().id);
+    return round ? { ...round } : null;
+  }
+
+  pendingFor(sectionId) {
+    const round = this.#rounds.get(sectionId);
+    return round ? { ...round } : null;
+  }
+
+  pendingRounds() {
+    return [...this.#rounds.values()]
+      .sort((a, b) => a.id - b.id)
+      .map((round) => ({ ...round }));
   }
 
   clear() {
-    this.#session = null;
+    this.#rounds.clear();
+    this.#live = null;
+    this.#orphan = null;
     this.#before = null;
   }
 
+  sectionOf(round) {
+    return this.#lookup(round.section);
+  }
+
   beforeInput(event) {
+    const section = this.#getSection();
     this.#before = readRange(this.#editor);
-    if (this.#session === null) this.#history.rememberRange(this.#getSection(), this.#before);
-    this.emit(event);
+    const live = this.#live && this.#live.section === section.id ? this.#live : null;
+    if (live) {
+      this.emit(event, live);
+      return;
+    }
+    const tail = this.tailFor(event, section);
+    if (tail) {
+      this.emit(event, tail);
+      return;
+    }
+    if (!this.#rounds.has(section.id)) this.#history.rememberRange(section, this.#before);
+    this.emit(event, null);
   }
 
   begin(event) {
@@ -53,7 +100,7 @@ export class CompositionSurface {
     const range = this.#before || readRange(this.#editor);
     this.#before = null;
     this.#history.rememberRange(section, range);
-    this.#session = {
+    const round = {
       id: ++this.#counter,
       text: event.data || '',
       section: section.id,
@@ -61,62 +108,158 @@ export class CompositionSurface {
       base: section.text,
       range
     };
-    this.emit(event);
-    this.#events.candidate(this.candidate, null);
+    this.#rounds.set(section.id, round);
+    this.#live = round;
+    if (this.#orphan && this.#orphan.section === section.id) this.#orphan = null;
+    this.emit(event, round);
+    this.#events.candidate(this.candidate, null, { ...round });
   }
 
   update(event) {
-    if (!this.#session) return;
-    this.#session.text = event.data || '';
-    const sample = this.emit(event);
-    this.#events.candidate(this.candidate, sample);
+    const round = this.#live || this.#orphan;
+    if (!round) return;
+    round.text = event.data || '';
+    const sample = this.emit(event, round);
+    this.#events.candidate(this.candidate, sample, { ...round });
   }
 
   finish(event) {
-    if (!this.#session) return;
-    const session = this.#session;
-    const owner = this.#getSection();
-    this.emit(event);
-    if (event.data) {
-      this.#history.record(owner, this.#editor.value, readRange(this.#editor), '合成确认');
-      this.#events.commit(this.#editor.value, 'composition', readRange(this.#editor));
-    } else if (owner.id === session.section) {
-      this.#editor.value = owner.text;
-      applyRange(this.#editor, session.range);
+    const round = this.#live || this.#orphan;
+    if (!round) return;
+    this.resolve(round, event, this.#live === round);
+  }
+
+  resolve(round, event, live) {
+    const viewId = this.#getSection().id;
+    const viewRange = readRange(this.#editor);
+    this.emit(event, round);
+    const origin = this.sectionOf(round);
+    const data = typeof event.data === 'string' ? event.data : '';
+    if (!origin) {
+      this.discard(round);
+      this.#events.candidate(this.candidate, null);
+      return;
     }
-    this.#session = null;
-    this.#before = null;
-    this.#events.candidate(null, null);
+    const here = origin.id === viewId;
+    if (data) {
+      if (live && here) {
+        this.commitTo(origin, this.#editor.value, readRange(this.#editor));
+      } else {
+        const text = insertText(origin.text, round.range, data);
+        const caret = rangeWithin(text, round.range.start + data.length);
+        this.commitTo(origin, text, caret);
+        if (here) this.restoreCurrent(caret);
+        else this.restoreView(viewRange);
+      }
+    } else if (here) {
+      this.restoreCurrent(round.range);
+    } else {
+      this.restoreView(viewRange);
+    }
+    this.discard(round);
+    this.#events.candidate(this.candidate, null);
     this.reportSelection();
   }
 
   input(event) {
     const section = this.#getSection();
     const range = readRange(this.#editor);
-    const type = nativeKind(event);
-    this.#history.record(section, this.#editor.value, range, type);
-    this.emit(event);
-    if (event.isComposing || this.#session) {
+    const live = this.#live && this.#live.section === section.id ? this.#live : null;
+    if (live) {
+      this.#history.record(section, this.#editor.value, range, nativeKind(event));
+      this.emit(event, live);
       this.reportSelection();
       return;
     }
-    this.#events.commit(this.#editor.value, type, range);
+    const tail = this.tailFor(event, section);
+    if (tail) {
+      this.captureTail(event, tail, section, range);
+      return;
+    }
+    const stale = this.#rounds.get(section.id);
+    if (stale && !compositionInput(event)) this.discard(stale);
+    this.#history.record(section, this.#editor.value, range, nativeKind(event));
+    this.emit(event, null);
+    if (event.isComposing) {
+      this.reportSelection();
+      return;
+    }
+    this.#events.commit(this.#editor.value, nativeKind(event), range, section.id);
     this.#before = null;
     this.reportSelection();
   }
 
-  emit(event) {
+  tailFor(event, section) {
+    const data = typeof event.data === 'string' ? event.data : '';
+    if (!data) return null;
+    const orphan = this.#orphan && this.#orphan.section !== section.id ? this.#orphan : null;
+    if (orphan && (data === orphan.text || orphan.text.endsWith(data))) return orphan;
+    if (!compositionInput(event)) return null;
+    const rounds = [...this.#rounds.values()]
+      .filter((round) => round.section !== section.id)
+      .sort((a, b) => b.id - a.id);
+    return rounds[0] || null;
+  }
+
+  captureTail(event, round, view, range) {
+    const origin = this.sectionOf(round);
+    const data = typeof event.data === 'string' ? event.data : '';
+    this.emit(event, round);
+    if (origin && data) {
+      const text = insertText(origin.text, round.range, data);
+      const caret = rangeWithin(text, round.range.start + data.length);
+      this.commitTo(origin, text, caret);
+      if (round.section === view.id) this.restoreCurrent(caret);
+      else this.restoreView(rangeWithin(view.text, range.start - data.length));
+    } else {
+      this.restoreView(range);
+    }
+    this.discard(round);
+    this.#events.candidate(this.candidate, null);
+    this.reportSelection();
+  }
+
+  commitTo(origin, text, caret) {
+    const range = rangeWithin(text, caret.start, caret.end, caret.direction);
+    this.#history.record(origin, text, range, '合成确认');
+    this.#events.commit(text, 'composition', range, origin.id);
+    return range;
+  }
+
+  discard(round) {
+    if (this.#rounds.get(round.section) === round) this.#rounds.delete(round.section);
+    if (this.#live === round) this.#live = null;
+    if (this.#orphan === round) this.#orphan = null;
+    this.#before = null;
+  }
+
+  restoreView(range) {
+    const view = this.#getSection();
+    this.#editor.value = view.text;
+    applyRange(this.#editor, range);
+  }
+
+  restoreCurrent(range) {
+    const view = this.#getSection();
+    this.#editor.value = view.text;
+    applyRange(this.#editor, rangeWithin(view.text, range.start, range.end, range.direction));
+  }
+
+  emit(event, round) {
+    const owner = this.#getSection();
+    const part = round !== null && roundEvent(event.type);
+    const place = part ? { id: round.section, revision: round.revision } : owner;
     return this.#events.event({
       type: event.type,
       inputType: event.inputType || '',
       value: typeof event.data === 'string' ? event.data : '',
       native: event.isTrusted,
       browserStamp: event.timeStamp,
-      composing: event.isComposing || this.#session !== null,
-      session: this.#session?.id ?? null,
-      section: this.#getSection().id,
-      revision: this.#getSection().revision,
-      range: this.#session ? { ...this.#session.range } : readRange(this.#editor)
+      composing: event.isComposing || part,
+      session: part ? round.id : null,
+      section: place.id,
+      revision: place.revision,
+      range: part ? { ...round.range } : readRange(this.#editor)
     });
   }
 
@@ -124,12 +267,18 @@ export class CompositionSurface {
     this.#events.selection(readRange(this.#editor));
   }
 
-  open(section, at = { start: 0, end: 0 }) {
-    this.#editor.value = section.text;
+  open(section, at = null) {
+    if (this.#live && this.#live.section !== section.id) {
+      this.#orphan = this.#live;
+      this.#live = null;
+    }
     this.#before = null;
+    const pending = this.#rounds.get(section.id);
+    const target = at || (pending ? pending.range : null) || { start: 0, end: 0 };
+    this.#editor.value = section.text;
     this.#history.forSection(section);
-    applyRange(this.#editor, at);
-    if (this.#session) this.#events.candidate(this.candidate, null);
+    applyRange(this.#editor, target);
+    this.#events.candidate(this.candidate, null);
     this.reportSelection();
   }
 

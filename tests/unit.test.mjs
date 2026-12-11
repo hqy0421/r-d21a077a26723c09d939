@@ -13,6 +13,199 @@ import { deliveryChecklist, formatManuscript } from '../web/review/delivery.js';
 import { compareCompositions, compareRows } from '../web/diagnostics/comparison.js';
 import { summarizeWindow } from '../web/diagnostics/recording-review.js';
 import { applicationRequests } from '../web/preview/measure.js';
+import { CompositionSurface } from '../web/input/session.js';
+import { InputJournal } from '../web/diagnostics/journal.js';
+
+function editorStub() {
+  const handlers = new Map();
+  const editor = {
+    value: '',
+    selectionStart: 0,
+    selectionEnd: 0,
+    selectionDirection: 'none',
+    offsetTop: 0,
+    focus() {},
+    setSelectionRange(start, end = start, direction = 'none') {
+      editor.selectionStart = start;
+      editor.selectionEnd = end;
+      editor.selectionDirection = direction;
+    },
+    addEventListener(type, handler) {
+      const list = handlers.get(type) || [];
+      list.push(handler);
+      handlers.set(type, list);
+    },
+    dispatch(event) {
+      for (const handler of handlers.get(event.type) || []) handler(event);
+    }
+  };
+  return editor;
+}
+
+function imeEvent(type, data = '', inputType = '') {
+  return {
+    type,
+    data,
+    inputType,
+    isComposing: type === 'compositionstart' || type === 'compositionupdate',
+    isTrusted: true,
+    timeStamp: 0
+  };
+}
+
+function surfaceHarness() {
+  const manuscript = new Manuscript(loadExample('short'));
+  const history = new EditHistory();
+  const editor = editorStub();
+  const calls = { candidate: [], commit: [], event: [], selection: [] };
+  const events = {
+    candidate: (candidate, sample) => calls.candidate.push({ candidate: candidate && { ...candidate }, sample }),
+    commit: (...args) => {
+      calls.commit.push(args);
+      return manuscript.commit(args[0], args[1], args[2], args[3]);
+    },
+    event: (entry) => {
+      calls.event.push(entry);
+      return entry;
+    },
+    selection: (range) => calls.selection.push(range)
+  };
+  const surface = new CompositionSurface(editor, () => manuscript.active, history, events,
+    (id) => manuscript.has(id) ? manuscript.find(id) : null);
+  editor.value = manuscript.active.text;
+  surface.open(manuscript.active);
+  return { manuscript, history, editor, calls, surface };
+}
+
+test('pending candidate stays with its section and a late confirm lands there', () => {
+  const { manuscript, history, editor, calls, surface } = surfaceHarness();
+  const foreword = manuscript.active;
+  editor.setSelectionRange(0);
+  surface.begin(imeEvent('compositionstart', ''));
+  surface.update(imeEvent('compositionupdate', '河'));
+  const map = manuscript.select('map');
+  surface.open(map);
+  assert.equal(surface.candidate, null);
+  assert.equal(surface.pendingFor('foreword').section, 'foreword');
+  assert.equal(editor.value, map.text);
+  surface.update(imeEvent('compositionupdate', '河口'));
+  assert.equal(surface.pendingFor('foreword').text, '河口');
+  assert.equal(calls.event.at(-1).section, 'foreword');
+
+  // Browser commits the IME text into the textarea that now shows the map section.
+  editor.value = '河口' + map.text;
+  editor.setSelectionRange(2);
+  surface.finish(imeEvent('compositionend', '河口'));
+
+  assert.equal(surface.composing, false);
+  assert.equal(surface.pendingFor('foreword'), null);
+  assert.equal(manuscript.find('foreword').text, '河口' + foreword.text);
+  assert.equal(manuscript.find('map').text, map.text);
+  assert.equal(editor.value, map.text);
+
+  // The trailing input event must not copy the stray textarea text into the map section.
+  surface.input(imeEvent('input', '河口', 'insertText'));
+  assert.equal(manuscript.find('map').text, map.text);
+  assert.equal(calls.commit.at(-1)[0], map.text);
+  assert.equal(history.counts(manuscript.find('map')).undo, 0);
+  assert.equal(history.counts(manuscript.find('foreword')).undo, 1);
+});
+
+test('a late cancel only resets its owning section and leaves the view intact', () => {
+  const { manuscript, editor, calls, surface } = surfaceHarness();
+  const foreword = manuscript.active;
+  editor.setSelectionRange(0);
+  surface.begin(imeEvent('compositionstart', ''));
+  surface.update(imeEvent('compositionupdate', '河'));
+  const map = manuscript.select('map');
+  surface.open(map);
+  editor.setSelectionRange(1);
+  surface.finish(imeEvent('compositionend', ''));
+
+  assert.equal(surface.composing, false);
+  assert.equal(manuscript.find('foreword').text, foreword.text);
+  assert.equal(manuscript.find('map').text, map.text);
+  assert.equal(editor.value, map.text);
+  assert.deepEqual(editor.selectionStart, 1);
+  assert.equal(calls.candidate.at(-1).candidate, null);
+  assert.equal(surface.candidate, null);
+});
+
+test('section handoff archives rounds by their starting section, including late tails', () => {
+  const { manuscript, surface, calls } = surfaceHarness();
+  surface.open(manuscript.active);
+  surface.begin(imeEvent('compositionstart', ''));
+  surface.update(imeEvent('compositionupdate', '河'));
+  const map = manuscript.select('map');
+  surface.open(map);
+  surface.update(imeEvent('compositionupdate', '河口'));
+  surface.finish(imeEvent('compositionend', '河口'));
+
+  surface.begin(imeEvent('compositionstart', ''));
+  surface.update(imeEvent('compositionupdate', '图'));
+  surface.finish(imeEvent('compositionend', '图'));
+
+  let clock = 0;
+  const journal = new InputJournal({ origin: 0, now: () => (clock += 1), reset() {} });
+  for (const entry of calls.event) journal.record(entry);
+  const handoff = journal.sectionHandoff(manuscript);
+
+  assert.deepEqual(handoff.sections.map((group) => group.section), ['foreword', 'map']);
+  const tail = handoff.sections[0].changes.filter((change) => change.session === 1);
+  assert.deepEqual(tail.map((change) => [change.phase, change.text, change.atMs > 0]),
+    [['compositionstart', '', true], ['compositionupdate', '河', true],
+      ['compositionupdate', '河口', true], ['compositionend', '河口', true]]);
+  assert.equal(handoff.sections[1].changes.filter((change) => change.session === 2).length, 3);
+});
+
+test('a browser tail input after switching commits into the round that started elsewhere', () => {
+  const { manuscript, editor, history, surface } = surfaceHarness();
+  const foreword = manuscript.active;
+  editor.setSelectionRange(0);
+  surface.begin(imeEvent('compositionstart', ''));
+  surface.update(imeEvent('compositionupdate', '河'));
+  const map = manuscript.select('map');
+  surface.open(map);
+
+  // Chromium restarts or completes composition in the newly shown textarea.
+  editor.value = '河' + map.text;
+  editor.setSelectionRange(1);
+  surface.input(imeEvent('input', '河', 'insertText'));
+
+  assert.equal(manuscript.find('foreword').text, '河' + foreword.text);
+  assert.equal(manuscript.find('map').text, map.text);
+  assert.equal(editor.value, map.text);
+  assert.equal(surface.pendingFor('foreword'), null);
+  assert.equal(history.counts(manuscript.find('map')).undo, 0);
+  assert.equal(history.counts(manuscript.find('foreword')).undo, 1);
+});
+
+test('rounds that started in different sections are archived together', () => {
+  const { manuscript, editor, calls, surface } = surfaceHarness();
+  editor.setSelectionRange(0);
+  surface.begin(imeEvent('compositionstart', ''));
+  surface.update(imeEvent('compositionupdate', '河'));
+  const map = manuscript.select('map');
+  surface.open(map);
+  editor.setSelectionRange(1);
+  surface.finish(imeEvent('compositionend', ''));
+
+  const museum = manuscript.select('museum');
+  surface.open(museum);
+  editor.setSelectionRange(2);
+  surface.begin(imeEvent('compositionstart', ''));
+  surface.update(imeEvent('compositionupdate', '灯'));
+  surface.finish(imeEvent('compositionend', ''));
+
+  assert.equal(manuscript.find('foreword').text.length > 0, true);
+  assert.equal(manuscript.find('museum').text, museum.text);
+
+  let clock = 0;
+  const journal = new InputJournal({ origin: 0, now: () => (clock += 1), reset() {} });
+  for (const entry of calls.event) journal.record(entry);
+  const handoff = journal.sectionHandoff(manuscript);
+  assert.deepEqual(handoff.sections.map((group) => group.section), ['foreword', 'museum']);
+});
 
 test('sample selection and commits keep each section independent', () => {
   const manuscript = new Manuscript(loadExample('short'));

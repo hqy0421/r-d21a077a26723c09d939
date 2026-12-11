@@ -26,9 +26,9 @@ export class CandidateCard {
     editor.addEventListener('scroll', () => this.place(), { passive: true });
   }
 
-  render(candidate, sectionTitle) {
+  render(candidate, sectionTitle, visible = true) {
     this.#current = candidate;
-    this.#card.hidden = !candidate?.text;
+    this.#card.hidden = !candidate?.text || !visible;
     if (this.#card.hidden) return;
     this.#word.textContent = candidate.text;
     this.#details.textContent = sectionTitle + ' · ' + (candidate.range.start + 1) + ' 位';

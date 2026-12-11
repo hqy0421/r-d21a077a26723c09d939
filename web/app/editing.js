@@ -1,4 +1,4 @@
-import { applyRange, readRange } from '../document/text.js';
+import { readRange } from '../document/text.js';
 import { SectionRail, renderSelection } from '../preview/rail.js';
 import { CompositionSurface } from '../input/session.js';
 import { CandidateCard } from '../input/floating.js';
@@ -32,10 +32,13 @@ export class EditingFlow {
         undo: (...args) => this.#read().history.undo(...args),
         redo: (...args) => this.#read().history.redo(...args)
       }, {
-        commit: (value, origin, range) => this.commit(value, origin, range),
+        commit: (value, origin, range, section) => this.commit(value, origin, range, section),
         candidate: (candidate, sample) => this.candidate(candidate, sample),
         selection: (range) => this.selection(range),
         event: (entry) => this.#event(entry)
+      }, (id) => {
+        const manuscript = this.#read().manuscript;
+        return manuscript && manuscript.has(id) ? manuscript.find(id) : null;
       });
 
     this.#ui.undo.addEventListener('click', () => this.moveHistory('undo'));
@@ -53,7 +56,11 @@ export class EditingFlow {
   }
 
   get pending() {
-    return this.#surface.candidate;
+    return this.#surface.pendingRounds();
+  }
+
+  pendingFor(sectionId) {
+    return this.#surface.pendingFor(sectionId);
   }
 
   load() {
@@ -79,11 +86,20 @@ export class EditingFlow {
     if (changed) {
       this.#rail.select(id);
       this.#surface.open(section, range);
+      this.refreshCard();
       this.syncControls();
       this.#changed.section(section);
     }
     if (range) this.#surface.goTo(range);
     return changed || Boolean(range);
+  }
+
+  refreshCard() {
+    const manuscript = this.#read().manuscript;
+    if (!manuscript) return;
+    const candidate = this.#surface.candidate;
+    const owner = candidate && manuscript.has(candidate.section) ? manuscript.find(candidate.section) : null;
+    this.#floating.render(candidate, owner ? owner.title : '', Boolean(owner));
   }
 
   selection(range) {
@@ -92,7 +108,8 @@ export class EditingFlow {
     const active = data.manuscript.active;
     const display = { ...active, text: this.text };
     renderSelection(this.#ui.selection, display, range);
-    if (!this.#surface?.composing) data.history.rememberRange(active, range);
+    const pending = this.#surface?.candidate;
+    if (!pending || pending.section !== active.id) data.history.rememberRange(active, range);
     this.syncControls();
   }
 
@@ -105,17 +122,24 @@ export class EditingFlow {
     this.#ui.redo.disabled = counts.redo === 0;
   }
 
-  commit(value, origin, range) {
-    const change = this.#read().manuscript.commit(value, origin, range);
+  commit(value, origin, range, section) {
+    const manuscript = this.#read().manuscript;
+    const id = section && manuscript.has(section) ? section : manuscript.activeId;
+    const change = manuscript.commit(value, origin, range, id);
     if (change) this.#changed.committed(change);
     this.syncControls();
   }
 
-  candidate(candidate, sample) {
-    const section = this.#read().manuscript.active;
-    this.#floating.render(candidate, section.title);
-    this.#announcer.publish(candidate);
-    this.#changed.candidate(candidate, sample);
+  candidate(candidate, sample, changed = null) {
+    const manuscript = this.#read().manuscript;
+    if (!manuscript) return;
+    const owner = candidate && manuscript.has(candidate.section) ? manuscript.find(candidate.section) : null;
+    const title = owner ? owner.title : '';
+    const visible = Boolean(owner && owner.id === manuscript.activeId);
+    this.#floating.render(candidate, title, visible);
+    const announced = changed && manuscript.has(changed.section) ? manuscript.find(changed.section) : owner;
+    this.#announcer.publish(changed ? { ...changed } : candidate, announced ? announced.title : '');
+    this.#changed.candidate(this.#surface.pendingRounds(), sample);
   }
 
   moveHistory(direction) {
@@ -139,10 +163,18 @@ export class EditingFlow {
 
   restoreLocation(sample) {
     if (!sample) return false;
-    const active = this.#read().manuscript.active;
-    applyRange(this.#ui.text, { start: 0, end: 0 });
-    this.#ui.text.focus();
-    this.#ui.selectionFeedback.textContent = '已回到 ' + active.title + ' 的正文开头。';
+    const data = this.#read();
+    const manuscript = data.manuscript;
+    const section = sample.section && manuscript.has(sample.section) ? manuscript.find(sample.section) : null;
+    if (!section) return false;
+    if (section.id !== manuscript.activeId) {
+      const ok = this.select(section.id, sample.range || { start: 0, end: 0 });
+      if (!ok) return false;
+    } else {
+      this.#surface.goTo(sample.range || { start: 0, end: 0 });
+      this.syncControls();
+    }
+    this.#ui.selectionFeedback.textContent = '已回到 ' + section.title + ' 的合成位置。';
     return true;
   }
 

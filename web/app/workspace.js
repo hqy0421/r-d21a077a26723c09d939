@@ -176,7 +176,10 @@ export class Workspace {
 
   returnToCandidate() {
     const sample = this.#journal.latestCandidate();
+    const known = sample && this.manuscript.has(sample.section) ? this.manuscript.find(sample.section) : null;
     const ok = this.#editor().restoreLocation(sample);
-    this.#ui.recording.controls.interaction.textContent = ok ? '定位命令已执行。' : '没有可定位的候选。';
+    this.#ui.recording.controls.interaction.textContent = ok
+      ? (known ? '已定位「' + known.title + '」的候选位置。' : '定位命令已执行。')
+      : '没有可定位的候选。';
   }
 }

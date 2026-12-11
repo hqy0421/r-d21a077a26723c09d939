@@ -75,3 +75,46 @@ test('selected sample accepts ordinary edits and stores them across reuse', asyn
     await page.close();
   }
 });
+
+test('a pending candidate stays under its own section when the reader changes sections', async () => {
+  const page = await chromium.page(server.url);
+  try {
+    await page.evaluate(selectText(0));
+    await page.compose('河');
+    await page.until('document.querySelector("#candidate-proof .proof-candidate")?.textContent === "河"');
+    assert.equal(await page.evaluate(
+      'document.querySelector("#candidate-proof [data-section=\\"foreword\\"] .proof-candidate")?.textContent'), '河');
+
+    await page.click('[data-open-section="map"]');
+    await page.frames(2);
+    assert.equal(await page.evaluate('document.querySelector("#active-title").textContent'), '旧图层');
+    const switched = await page.evaluate(`({
+      editor: document.querySelector('#editor').value,
+      card: document.querySelector('#floating-candidate').hidden,
+      candidate: document.querySelector('#candidate-proof [data-section="foreword"] .proof-candidate')?.textContent,
+      mapCandidate: document.querySelector('#candidate-proof [data-section="map"] .proof-candidate')?.textContent || null
+    })`);
+    assert.equal(switched.editor.startsWith('档案员'), true);
+    assert.equal(switched.card, true);
+    assert.equal(switched.candidate, '河');
+    assert.equal(switched.mapCandidate, null);
+
+    // Completing the IME round now must land in the section where it began.
+    await page.insert('河');
+    await page.frames(3);
+    const state = await page.evaluate(`({
+      value: document.querySelector('#editor').value,
+      map: [...document.querySelectorAll('#formal-proof [data-section]')]
+        .find(p => p.dataset.section === 'map').querySelector('.proof-line').textContent,
+      foreword: [...document.querySelectorAll('#formal-proof [data-section]')]
+        .find(p => p.dataset.section === 'foreword').querySelector('.proof-line').textContent,
+      candidate: document.querySelector('#candidate-proof .proof-candidate')?.textContent || null
+    })`);
+    assert.equal(state.value, switched.editor);
+    assert.equal(state.map.startsWith('档案员'), true);
+    assert.equal(state.foreword.startsWith('河春潮'), true);
+    assert.equal(state.candidate, null);
+  } finally {
+    await page.close();
+  }
+});

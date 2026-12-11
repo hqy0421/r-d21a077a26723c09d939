@@ -68,13 +68,13 @@ function opened() {
   review.feedback('可添加眉注、收藏节选或确认当前校样。');
 }
 
-function renderCandidate(candidate) {
+function renderCandidate(rounds) {
   const manuscript = workspace.manuscript;
-  const render = proofs.renderCandidate(manuscript.sections(), manuscript.activeId, candidate);
+  const render = proofs.renderCandidate(manuscript.sections(), rounds);
   meter.candidatePaint(render);
   const detail = render.text ? '待确认 · ' + render.text : '未出现待确认文字';
   ui.proofs.controls.candidateStatus.textContent = detail;
-  if (candidate?.text && search.active) search.refresh();
+  if (rounds.some((round) => round?.text) && search.active) search.refresh();
   return render;
 }
 
@@ -83,14 +83,15 @@ function requestPreview() {
   conductor.request(() => editing.pending, null);
 }
 
-function candidateChanged(candidate, sample) {
-  conductor.request(() => candidate, sample);
+function candidateChanged(rounds, sample) {
+  conductor.request(() => rounds, sample);
 }
 
 function sectionChanged(section) {
   const manuscript = workspace.manuscript;
   const range = editing.range;
   review.render();
+  conductor.request(() => editing.pending, null);
   if (proofs.jumpCandidate(section.id, 1)) proofs.jumpFormal(section.id, 1);
   ui.editor.controls.selection.dataset.section = manuscript.activeId;
   ui.editor.controls.selection.dataset.offset = String(range.start);

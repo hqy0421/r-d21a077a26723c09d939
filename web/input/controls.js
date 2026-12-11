@@ -16,9 +16,10 @@ export class CandidateAnnouncer {
     this.renderCount();
   }
 
-  publish(candidate) {
+  publish(candidate, sectionTitle = '') {
+    const owner = sectionTitle ? ' · ' + sectionTitle : '';
     this.#region.textContent = candidate
-      ? (candidate.text ? '候选 ' + candidate.text : '开始输入候选')
+      ? (candidate.text ? '候选 ' + candidate.text + owner : '开始输入候选' + owner)
       : '候选输入结束';
     this.#count += 1;
     this.renderCount();

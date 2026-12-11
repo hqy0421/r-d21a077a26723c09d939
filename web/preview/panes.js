@@ -1,5 +1,5 @@
 import { node, setPressed, sizeLabel } from '../app/dom.js';
-import { candidateAtEnd, layoutDocument, summaryFor } from './projection.js';
+import { candidatesAtEnd, layoutDocument, summaryFor } from './projection.js';
 
 function renderLine(line) {
   return node('p', {
@@ -75,9 +75,9 @@ export class ProofPanes {
     this.#pin.textContent = '固定定稿校样';
   }
 
-  renderCandidate(sections, id, candidate) {
+  renderCandidate(sections, rounds) {
     const startedAt = performance.now();
-    const layout = candidateAtEnd(sections, id, candidate);
+    const layout = candidatesAtEnd(sections, Array.isArray(rounds) ? rounds : [rounds]);
     replacePages(this.#draftHost, layout);
     const text = this.#draftHost.querySelector('.proof-candidate')?.textContent || '';
     const paragraphCount = this.#draftHost.querySelectorAll('.proof-line').length;

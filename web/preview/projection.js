@@ -10,13 +10,17 @@ export function layoutDocument(sections) {
   }));
 }
 
-export function candidateAtEnd(sections, sectionId, candidate) {
+export function candidatesAtEnd(sections, rounds) {
   const layout = layoutDocument(sections);
-  if (!candidate?.text) return layout;
-  return layout.map((section) => section.id === sectionId ? {
-    ...section,
-    candidate: candidate.text
-  } : section);
+  if (!rounds?.length) return layout;
+  const bySection = new Map();
+  for (const round of rounds) {
+    if (round?.text) bySection.set(round.section, round.text);
+  }
+  if (bySection.size === 0) return layout;
+  return layout.map((section) => bySection.has(section.id)
+    ? { ...section, candidate: bySection.get(section.id) }
+    : section);
 }
 
 export function pageCount(layout) {

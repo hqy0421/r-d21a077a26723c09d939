@@ -121,20 +121,33 @@ export class InputJournal {
   }
 
   sectionHandoff(manuscript) {
-    const active = manuscript.active;
     const events = this.#events.filter((entry) => entry.session !== null);
-    return {
-      document: manuscript.id,
-      sections: [{
-        section: active.id,
-        title: active.title,
-        changes: events.map((row) => ({
-          phase: row.type,
-          text: row.value,
-          session: row.session,
-          atMs: row.atMs
-        }))
-      }]
-    };
+    const order = new Map(manuscript.sections().map((section, index) => [section.id, index]));
+    const groups = new Map();
+    for (const row of events) {
+      let group = groups.get(row.section);
+      if (!group) {
+        const known = manuscript.has(row.section) ? manuscript.find(row.section) : null;
+        group = {
+          section: row.section,
+          title: known ? known.title : row.section,
+          changes: []
+        };
+        groups.set(row.section, group);
+      }
+      group.changes.push({
+        phase: row.type,
+        text: row.value,
+        session: row.session,
+        atMs: row.atMs
+      });
+    }
+    let sections = [...groups.values()].sort(
+      (a, b) => (order.get(a.section) ?? Infinity) - (order.get(b.section) ?? Infinity));
+    if (sections.length === 0) {
+      const active = manuscript.active;
+      sections = [{ section: active.id, title: active.title, changes: [] }];
+    }
+    return { document: manuscript.id, sections };
   }
 }
